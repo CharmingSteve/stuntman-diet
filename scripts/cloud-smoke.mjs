@@ -74,9 +74,13 @@ function get(PK, SK) {
 }
 async function waitFor(test, seconds, label) {
   const deadline = Date.now() + seconds * 1000;
+  let attempt = 0;
   while (Date.now() < deadline) {
     const result = await test();
     if (result) return result;
+    attempt++;
+    const elapsed = Math.round((Date.now() - (deadline - seconds * 1000)) / 1000);
+    console.error(`⏳ ${label} (${elapsed}s / ${seconds}s, attempt ${attempt})`);
     await sleep(15000);
   }
   throw new Error(`Timed out: ${label}`);
