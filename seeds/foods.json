@@ -123,7 +123,10 @@
       "aliases": [
         "mixed vegetables",
         "mixed veggies",
-        "vegetable mix"
+        "vegetable mix",
+        "low cal veggies",
+        "low calorie vegetables",
+        "low calorie veggies"
       ],
       "category": "vegetables",
       "basis": {
@@ -697,11 +700,30 @@
       },
       "source": "prompt_seed"
     },
+
+    {
+      "id": "boiled_egg_large",
+      "name": "Hard boiled egg (large)",
+      "aliases": [
+        "large egg",
+        "boiled egg",
+        "hard boiled egg"
+      ],
+      "category": "other",
+      "basis": {
+        "type": "per_unit",
+        "unit": "egg",
+        "calories_per_unit": 75
+      },
+      "source": "prompt_seed"
+    },
     {
       "id": "tuna",
       "name": "Tuna",
       "aliases": [
-        "canned tuna"
+        "canned tuna",
+        "tuna with little mayonnaise",
+        "tuna with little mayo"
       ],
       "category": "other",
       "basis": {
