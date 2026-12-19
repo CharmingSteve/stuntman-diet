@@ -1,17 +1,20 @@
 import { createHash } from "node:crypto";
 import { DynamoDBClient, DescribeContinuousBackupsCommand, ExportTableToPointInTimeCommand, DescribeExportCommand } from "@aws-sdk/client-dynamodb";
+import { DynamoDBDocumentClient, ScanCommand } from "@aws-sdk/lib-dynamodb";
 import { S3Client, GetObjectCommand, HeadObjectCommand } from "@aws-sdk/client-s3";
 import { GlueClient, CreatePartitionCommand, GetTableCommand } from "@aws-sdk/client-glue";
 import { z } from "zod";
 import { DynamoStore } from "./store-dynamo.js";
 import { StoreConflict, type Store, type StoreItem, type StoreWrite } from "./store.js";
-import { write } from "./ledger.js";
+import { daySchema, entrySchema, write } from "./ledger.js";
+import { dayKeyFor } from "./time.js";
 
 export const exportPK = "SYSTEM#EXPORT";
 // Holds the job_id of the one pending or running export, or null when idle. Polls read this
 // instead of scanning job history, and submission checks it before creating a job.
 export const activeSK = "ACTIVE";
 const dynamo = new DynamoDBClient({});
+const documentDynamo = DynamoDBDocumentClient.from(dynamo);
 const s3 = new S3Client({});
 const glue = new GlueClient({});
 const jobSchema = z.object({
@@ -61,6 +64,45 @@ export async function requestExport(store: Store): Promise<string> {
     }
   }
   throw new StoreConflict("The export pointer kept changing; retry the request.");
+}
+
+export async function materializeAutomaticCompleteness(store: Store, now = new Date()): Promise<number> {
+  const days = new Map<string, StoreItem>();
+  const activeDays = new Set<string>();
+  let startKey: Record<string, unknown> | undefined;
+  do {
+    const result = await documentDynamo.send(new ScanCommand({
+      TableName: config("TABLE_NAME"),
+      ConsistentRead: true,
+      ProjectionExpression: "PK, SK, #entity, #version, #data",
+      FilterExpression: "#entity = :day OR #entity = :entry",
+      ExpressionAttributeNames: { "#entity": "entity", "#version": "version", "#data": "data" },
+      ExpressionAttributeValues: { ":day": "day", ":entry": "entry" },
+      ...(startKey ? { ExclusiveStartKey: startKey } : {})
+    }));
+    for (const item of (result.Items ?? []) as StoreItem[]) {
+      if (item.entity === "day") days.set(`${item.PK}\0${item.data.day_key}`, item);
+      if (item.entity === "entry" && entrySchema.parse(item.data).status === "active") {
+        activeDays.add(`${item.PK}\0${item.data.day_key}`);
+      }
+    }
+    startKey = result.LastEvaluatedKey as Record<string, unknown> | undefined;
+  } while (startKey);
+
+  const writes: StoreWrite[] = [];
+  for (const [key, old] of days) {
+    const data = daySchema.parse(old.data);
+    if (data.completeness === "missing" &&
+        activeDays.has(key) &&
+        data.day_key < dayKeyFor(now, data.timezone)) {
+      writes.push(write(old.PK, old.SK, "day", { ...data, completeness: "complete" }, old));
+    }
+  }
+  for (let offset = 0; offset < writes.length; offset += 100) {
+    await store.transact(writes.slice(offset, offset + 100));
+  }
+  console.info("automatic day completeness materialized", { completed_days: writes.length });
+  return writes.length;
 }
 async function checkedManifest(bucket: string, key: string): Promise<string> {
   const result = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
@@ -182,7 +224,13 @@ async function processJob(store: Store, row: StoreItem, pointer: StoreItem): Pro
 export async function handler(event: { nightly?: boolean } = {}): Promise<{ status: string }> {
   const store = new DynamoStore();
   try {
-    if (event.nightly) await requestExport(store);
+    if (event.nightly) {
+      await materializeAutomaticCompleteness(store);
+      await requestExport(store);
+      // The export snapshot is advanced by the next seven-minute poll, after DynamoDB
+      // point-in-time recovery has caught up with these completion writes.
+      return { status: "ok" };
+    }
     await processExports(store);
     return { status: "ok" };
   } finally { store.close(); }
