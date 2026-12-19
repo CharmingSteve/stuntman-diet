@@ -139,6 +139,8 @@ describe("native snapshot publication", () => {
   });
 
   it("reuses durable refresh slots and never uses a Scan", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    at("2024-12-31T23:59:59Z");
     const id = await requestExport(store);
     expect(await requestExport(store)).toBe(id);
     aws.dynamo.mockImplementation(async (c: { constructor: { name: string } }) => {
@@ -172,6 +174,25 @@ describe("native snapshot publication", () => {
     expect(inputs[0].ExportTime.toISOString()).toBe("2025-01-01T00:00:00.000Z");
     expect((await store.get(exportPK, "JOB#retry"))?.data.status).toBe("running");
     expect(await pointer()).toBe("retry");
+  });
+  it("waits for PITR to include the writes made before the export request", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    at("2026-01-01T00:00:00Z");
+    const id = await requestExport(store);
+    aws.dynamo.mockResolvedValue({
+      ContinuousBackupsDescription: {
+        PointInTimeRecoveryDescription: { LatestRestorableDateTime: new Date("2025-12-31T23:59:59Z") }
+      }
+    });
+    await processExports(store);
+    expect((await store.get(exportPK, `JOB#${id}`))?.data.snapshot_at).toBeUndefined();
+    aws.dynamo.mockResolvedValue({
+      ContinuousBackupsDescription: {
+        PointInTimeRecoveryDescription: { LatestRestorableDateTime: new Date("2026-01-01T00:00:00Z") }
+      }
+    });
+    await processExports(store);
+    expect((await store.get(exportPK, `JOB#${id}`))?.data.snapshot_at).toBe("2026-01-01T00:00:00.000Z");
   });
   it("validates native manifests/checksums including multipart ETags", async () => {
     const manifest = manifests();
@@ -217,12 +238,14 @@ describe("active export pointer", () => {
     expect(aws.dynamo).not.toHaveBeenCalled();
   });
   it("an active poll reads the pointer and its job, then writes that job only", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    at("2025-01-01T00:00:00Z");
     await store.transact([
       write(exportPK, "JOB#busy", "export_job", { job_id: "busy", status: "pending", requested_at: "2025-01-01T00:00:00Z" }),
       write(exportPK, "JOB#old", "export_job", { job_id: "old", status: "complete", requested_at: "2024-12-01T00:00:00Z" }),
       write(exportPK, activeSK, "export_active", { job_id: "busy" })
     ]);
-    aws.dynamo.mockResolvedValue({ ContinuousBackupsDescription: { PointInTimeRecoveryDescription: { LatestRestorableDateTime: new Date("2025-01-01T00:00:00Z") } } });
+    aws.dynamo.mockResolvedValue({ ContinuousBackupsDescription: { PointInTimeRecoveryDescription: { LatestRestorableDateTime: new Date("2025-01-01T00:00:01Z") } } });
     const watched = recorded(store);
     await processExports(watched.store);
     expect(watched.calls).toEqual([

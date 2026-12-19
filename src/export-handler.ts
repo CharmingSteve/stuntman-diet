@@ -162,6 +162,14 @@ async function processJob(store: Store, row: StoreItem, pointer: StoreItem): Pro
         const status = await dynamo.send(new DescribeContinuousBackupsCommand({ TableName: config("TABLE_NAME") }));
         const time = status.ContinuousBackupsDescription?.PointInTimeRecoveryDescription?.LatestRestorableDateTime;
         if (!time) throw new Error("PITR has no available snapshot time");
+        if (time.getTime() < Date.parse(job.requested_at)) {
+          console.info("export waiting for PITR", {
+            job_id: job.job_id,
+            requested_at: job.requested_at,
+            latest_restorable_at: time.toISOString()
+          });
+          return;
+        }
         // Persist all variable request parameters before the external side effect.
         await store.transact([write(exportPK, row.SK, "export_job", {
           ...job, snapshot_at: time.toISOString(), snapshot_id: job.job_id
