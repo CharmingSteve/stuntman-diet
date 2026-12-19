@@ -3,13 +3,20 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { createDatabase } from "../src/db.js";
 import { SQLiteStore } from "../src/store-sqlite.js";
 import { allItems, StoreConflict, type Store, type StoreWrite } from "../src/store.js";
-import { write } from "../src/ledger.js";
-import { exportPK, activeSK, requestExport, processExports, validateExport } from "../src/export-handler.js";
+import { entrySchema, userPK, write } from "../src/ledger.js";
+import { exportPK, activeSK, materializeAutomaticCompleteness, requestExport, processExports, validateExport } from "../src/export-handler.js";
 
 const aws = vi.hoisted(() => ({ dynamo: vi.fn(), s3: vi.fn(), glue: vi.fn() }));
 vi.mock("@aws-sdk/client-dynamodb", async (original) => {
   const actual = await original<typeof import("@aws-sdk/client-dynamodb")>();
   return { ...actual, DynamoDBClient: class { send = aws.dynamo; } };
+});
+vi.mock("@aws-sdk/lib-dynamodb", async (original) => {
+  const actual = await original<typeof import("@aws-sdk/lib-dynamodb")>();
+  return {
+    ...actual,
+    DynamoDBDocumentClient: { from: () => ({ send: aws.dynamo }) }
+  };
 });
 vi.mock("@aws-sdk/client-s3", async (original) => {
   const actual = await original<typeof import("@aws-sdk/client-s3")>();
@@ -65,7 +72,75 @@ const runningJob = (id: string): Record<string, unknown> => ({
   snapshot_at: "2025-01-01T00:00:00Z", export_arn: `arn:export:${id}`
 });
 describe("native snapshot publication", () => {
+  it("materializes automatic completeness for past days with active entries", async () => {
+    const items = [
+      {
+        PK: userPK("u"), SK: "DAY#2026-12-06#META", entity: "day", version: 1,
+        data: {
+          day_key: "2026-12-06", timezone: "Asia/Jerusalem", eligibility: "tracked",
+          completeness: "missing", burn_total: 2000, burn_source: "assumed",
+          accept_default_burn: false, burn_components: []
+        }
+      },
+      {
+        PK: userPK("u"), SK: "DAY#2026-12-06#ENTRY#one", entity: "entry", version: 1,
+        data: entrySchema.parse({
+          id: "one", day_key: "2026-12-06", occurred_at: "2026-12-06T12:00:00+02:00",
+          timezone: "Asia/Jerusalem", display_name: "lunch", calories: 500,
+          status: "active", calories_source: "user_number", match_stage: "user",
+          created_at: "2026-12-06T12:00:00Z"
+        })
+      },
+      {
+        PK: userPK("v"), SK: "DAY#2026-12-06#META", entity: "day", version: 1,
+        data: {
+          day_key: "2026-12-06", timezone: "Asia/Jerusalem", eligibility: "tracked",
+          completeness: "partial", burn_total: 2000, burn_source: "assumed",
+          accept_default_burn: false, burn_components: []
+        }
+      },
+      {
+        PK: userPK("v"), SK: "DAY#2026-12-06#ENTRY#one", entity: "entry", version: 1,
+        data: entrySchema.parse({
+          id: "one", day_key: "2026-12-06", occurred_at: "2026-12-06T12:00:00+02:00",
+          timezone: "Asia/Jerusalem", display_name: "lunch", calories: 500,
+          status: "active", calories_source: "user_number", match_stage: "user",
+          created_at: "2026-12-06T12:00:00Z"
+        })
+      }
+    ];
+    await store.transact(items.map((item) => ({ item, expectedVersion: null })));
+    aws.dynamo.mockResolvedValueOnce({ Items: items });
+    expect(await materializeAutomaticCompleteness(store, new Date("2026-12-07T10:00:00+02:00"))).toBe(1);
+    expect((await store.get(userPK("u"), "DAY#2026-12-06#META"))?.data.completeness).toBe("complete");
+    expect((await store.get(userPK("v"), "DAY#2026-12-06#META"))?.data.completeness).toBe("partial");
+    expect(aws.dynamo.mock.calls[0]?.[0].constructor.name).toBe("ScanCommand");
+  });
+
+  it("does not materialize today's or entry-less days", async () => {
+    const today = {
+      PK: userPK("u"), SK: "DAY#2026-12-07#META", entity: "day", version: 1,
+      data: {
+        day_key: "2026-12-07", timezone: "Asia/Jerusalem", eligibility: "tracked",
+        completeness: "missing", burn_total: 2000, burn_source: "assumed",
+        accept_default_burn: false, burn_components: []
+      }
+    };
+    const entryless = {
+      PK: userPK("u"), SK: "DAY#2026-12-06#META", entity: "day", version: 1,
+      data: { ...today.data, day_key: "2026-12-06" }
+    };
+    await store.transact([
+      { item: today, expectedVersion: null },
+      { item: entryless, expectedVersion: null }
+    ]);
+    aws.dynamo.mockResolvedValueOnce({ Items: [today, entryless] });
+    expect(await materializeAutomaticCompleteness(store, new Date("2026-12-07T10:00:00+02:00"))).toBe(0);
+  });
+
   it("reuses durable refresh slots and never uses a Scan", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    at("2024-12-31T23:59:59Z");
     const id = await requestExport(store);
     expect(await requestExport(store)).toBe(id);
     aws.dynamo.mockImplementation(async (c: { constructor: { name: string } }) => {
@@ -99,6 +174,25 @@ describe("native snapshot publication", () => {
     expect(inputs[0].ExportTime.toISOString()).toBe("2025-01-01T00:00:00.000Z");
     expect((await store.get(exportPK, "JOB#retry"))?.data.status).toBe("running");
     expect(await pointer()).toBe("retry");
+  });
+  it("waits for PITR to include the writes made before the export request", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    at("2026-01-01T00:00:00Z");
+    const id = await requestExport(store);
+    aws.dynamo.mockResolvedValue({
+      ContinuousBackupsDescription: {
+        PointInTimeRecoveryDescription: { LatestRestorableDateTime: new Date("2025-12-31T23:59:59Z") }
+      }
+    });
+    await processExports(store);
+    expect((await store.get(exportPK, `JOB#${id}`))?.data.snapshot_at).toBeUndefined();
+    aws.dynamo.mockResolvedValue({
+      ContinuousBackupsDescription: {
+        PointInTimeRecoveryDescription: { LatestRestorableDateTime: new Date("2026-01-01T00:00:00Z") }
+      }
+    });
+    await processExports(store);
+    expect((await store.get(exportPK, `JOB#${id}`))?.data.snapshot_at).toBe("2026-01-01T00:00:00.000Z");
   });
   it("validates native manifests/checksums including multipart ETags", async () => {
     const manifest = manifests();
@@ -144,12 +238,14 @@ describe("active export pointer", () => {
     expect(aws.dynamo).not.toHaveBeenCalled();
   });
   it("an active poll reads the pointer and its job, then writes that job only", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    at("2025-01-01T00:00:00Z");
     await store.transact([
       write(exportPK, "JOB#busy", "export_job", { job_id: "busy", status: "pending", requested_at: "2025-01-01T00:00:00Z" }),
       write(exportPK, "JOB#old", "export_job", { job_id: "old", status: "complete", requested_at: "2024-12-01T00:00:00Z" }),
       write(exportPK, activeSK, "export_active", { job_id: "busy" })
     ]);
-    aws.dynamo.mockResolvedValue({ ContinuousBackupsDescription: { PointInTimeRecoveryDescription: { LatestRestorableDateTime: new Date("2025-01-01T00:00:00Z") } } });
+    aws.dynamo.mockResolvedValue({ ContinuousBackupsDescription: { PointInTimeRecoveryDescription: { LatestRestorableDateTime: new Date("2025-01-01T00:00:01Z") } } });
     const watched = recorded(store);
     await processExports(watched.store);
     expect(watched.calls).toEqual([

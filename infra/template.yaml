@@ -59,6 +59,7 @@ Resources:
                   - !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AWS::StackName}-exports
   DietTable:
     Type: AWS::DynamoDB::Table
+    # checkov:skip=CKV_AWS_119:DynamoDB always encrypts at rest with an AWS-owned key; this table intentionally avoids per-request CMK charges.
     DeletionPolicy: Retain
     UpdateReplacePolicy: Retain
     Properties:
@@ -259,7 +260,7 @@ Resources:
                 Action: [logs:CreateLogStream, logs:PutLogEvents]
                 Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AWS::StackName}-exports:log-stream:*
               - Effect: Allow
-                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem, dynamodb:Query, dynamodb:ConditionCheckItem, dynamodb:DescribeContinuousBackups, dynamodb:ExportTableToPointInTime]
+                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem, dynamodb:Query, dynamodb:Scan, dynamodb:ConditionCheckItem, dynamodb:DescribeContinuousBackups, dynamodb:ExportTableToPointInTime]
                 Resource: !GetAtt DietTable.Arn
               - Effect: Allow
                 Action: dynamodb:DescribeExport
@@ -279,6 +280,7 @@ Resources:
   ExportWorker:
     Type: AWS::Lambda::Function
     # checkov:skip=CKV_AWS_117:Worker uses only regional AWS APIs, no private network resources. No inbound function URL exists; a VPC would require unnecessary NAT or endpoints.
+    # checkov:skip=CKV_AWS_173:Environment variables contain only resource names and table/bucket identifiers, never secrets.
     DependsOn: WorkerLogGroup
     Properties:
       FunctionName: !Sub ${AWS::StackName}-exports

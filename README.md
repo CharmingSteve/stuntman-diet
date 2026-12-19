@@ -63,7 +63,11 @@ in this repo uses `--profile click --region us-east-1`.
    - **Parse.** `src/llm.ts` sends the text, the profile timezone, and the whole
      catalog (`FOOD_DB`) to Bedrock with the system prompt. The model must answer
      through the forced tool `record_food_intent`. The reply is validated with
-     zod, and a malformed reply gets one retry.
+     zod, and a malformed reply gets one retry. For a food photo, it must return
+     one estimated item and calories for every visible food. If the first reply
+     leaves the photo empty or leaves estimated calories unresolved, the app
+     retries with a direct instruction to log normal portions rather than ask
+     before recording.
    - **Burn override.** `src/parsing.ts` reads `1550 + 1200` or
      `burned so far 3250` directly and overrides the model's burn.
    - **Resolve.** `src/resolver.ts` matches each item against the catalog and
@@ -417,7 +421,11 @@ export.
   entries is `partial` while it is today and `complete` once it has ended. You
   can flag a day `partial` (incomplete) or confirm it `complete` in History. A
   new or changed entry on a day you had confirmed reopens that day to automatic.
-  Analytics apply the same rule.
+  Analytics apply the same rule. The nightly export worker also materializes the
+  automatic result in DynamoDB: after the local day ends, an `Automatic` day
+  with active entries is stored as literal `complete`, so exports and downstream
+  systems see the same status as the app. It does not overwrite explicit
+  `partial` or `complete` choices, today, or a day with no active entries.
 - **Burn:** `recorded` (a burn you wrote) or `assumed`. Every tracked day stores
   **2000 kcal** as `assumed` until you write a burn, which replaces it as
   `recorded`. Untracked days store no burn.
@@ -471,7 +479,10 @@ summary total that disagrees with the ledger leaves the day `partial`.
   worker polls every 7 minutes, validates the manifest, checksums, and ETags, registers a Glue
   partition for the data directory only, then publishes `LATEST` only if the
   new snapshot is newer. If anything fails, the last good snapshot stays.
-- **Nightly export:** 03:00 Asia/Jerusalem.
+- **Nightly completion and export:** at 03:00 Asia/Jerusalem the worker first
+  persists automatic completeness for past days with active entries. It waits
+  until DynamoDB PITR has advanced past that request before selecting the
+  snapshot, preventing an export from containing pre-completion values.
 - **Queries** are asynchronous. They time out after 2 minutes, can be
   cancelled (`DELETE /api/trends/:id`), are capped at 100 MiB scanned per
   query, and write results to private, encrypted S3 for 7 days. Results are
@@ -762,7 +773,10 @@ Every tracked file, grouped by purpose.
 - `catalog.ts`: idempotent upsert of the catalog into the store, preserving user overrides.
 - `analytics.ts`: trend reports. Live local mode, Athena snapshot mode, the pinned-snapshot SQL, refresh orchestration.
 - `trends.ts`: re-exports the trend functions from `analytics.ts`.
-- `export-handler.ts`: export worker Lambda handler. Starts and polls native exports, validates manifests, registers Glue partitions, publishes `LATEST`.
+- `export-handler.ts`: export worker Lambda handler. Materializes automatic
+  past-day completeness before nightly snapshots, waits for PITR to include the
+  writes, starts/polls native exports, validates manifests, registers Glue
+  partitions, and publishes `LATEST`.
 - `imports.ts`: import preview, review, confirm, and report, including browser-table revisions.
 - `browser-import.ts`: converts ChatGPT or text conversation JSON to canonical records (active branch, daily tables only).
 - `backup.ts`: SQLite `VACUUM INTO` backup to S3 and a restore helper.
@@ -803,7 +817,6 @@ Every tracked file, grouped by purpose.
 
 **`prompts/`: older copies and agent briefs. Not read by the app or the deploy scripts.**
 
-- `stuntman-diet-system-prompt.md`: an older prompt. It has the earlier "ask about pizza" rule, not the current 50-kcal rule in `docs/`.
 - `foods.json`: an older catalog. It lacks the peanut-butter `secondary` units now in `seeds/foods.json`.
 - `AWS-WEB-FUNCTIONS.md`: the superseded EFS/SQLite deployment brief.
 - `copilot-build-prompt.md`: the original v1 build brief.
@@ -820,7 +833,7 @@ Edit `seeds/` and `docs/`, not `prompts/`.
 | `app.test.ts` | Time rules, resolution, corrections, HTTP routes, idempotent profile and day updates, rendering |
 | `auth.test.ts` | JWT verification, wrong client, expiry, smoke-token scope, error mapping |
 | `catalog.test.ts` | Catalog reseeding keeps overrides, stated amounts, ambiguity tolerance |
-| `export.test.ts` | Native export publication with mocked AWS: refresh slots, retries, manifest checks, no regression to older snapshots, failures keep the last good one |
+| `export.test.ts` | Native export publication with mocked AWS: automatic completion, PITR ordering, refresh slots, retries, manifest checks, no regression to older snapshots, failures keep the last good one |
 | `import-revisions.test.ts` | Browser daily-table revisions: replacement, duplicates, conflicts, crash recovery, concurrency, transaction size |
 | `ledger.test.ts` | Day policy, idempotency, chat logging and corrections, canonical imports, 18-month import, Athena SQL pinning, local reconciliation |
 | `llm.test.ts` | Forced tool contract and the retry rule |
